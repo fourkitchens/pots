@@ -1,7 +1,8 @@
 #!/bin/bash
 #
-# Run an automated dependency update: update packages, apply the database updates and
-# configuration changes they bring with them, push a branch, open a ticket and a PR.
+# Run an automated dependency update: open a ticket for the selected packages, update them,
+# apply the database updates and configuration changes they bring with them, push a branch,
+# open a PR, and update the ticket with the PR link (or with why there is no PR).
 #
 # Usage: run-update [security|composer]
 #
@@ -25,7 +26,7 @@
 #
 # The two modes differ only in which packages are selected, which is delegated to an
 # overridable select-packages-<mode> script. Everything after that - the Drupal
-# environment, updatedb, config export, commits, push, ticket and PR - is shared.
+# environment, the ticket, updatedb, config export, commits, push and PR - is shared.
 
 # Exit on error
 set -e
@@ -438,11 +439,39 @@ patch_failure_reason() {
 # plugin or a scaffold step blowing up -- leaves the new versions in composer.lock. Left
 # there, the next package's `git add composer.*` commits them under the wrong name, and
 # without a reinstall every later update runs against a half-updated vendor/.
+# Composer plugins installed in vendor/ that composer.json's config.allow-plugins does not
+# mention (neither by name nor by a "vendor/*" pattern), one per line. Empty when
+# allow-plugins is `true` (everything allowed) or vendor/ has no installed.json.
+installed_plugins_not_allowed() {
+  [ -f vendor/composer/installed.json ] || return 0
+  jq -r --slurpfile root composer.json '
+      ($root[0].config["allow-plugins"] // {}) as $allow
+      | if $allow == true then empty else
+          ( if ($allow | type) == "object" then $allow | keys else [] end
+            | map("^" + (gsub("[.]"; "\\.") | gsub("[*]"; ".*")) + "$") ) as $patterns
+          | (.packages // .)[]
+          | select(.type == "composer-plugin") | .name
+          | . as $n | select([ $patterns[] as $p | $n | test($p) ] | any | not)
+        end' vendor/composer/installed.json 2>/dev/null || true
+}
+
 rollback_package_update() {
-  local files=( composer.json composer.lock )
+  local files=( composer.json composer.lock ) blocked plugin install_rc=0
   git ls-files --error-unmatch patches.lock.json >/dev/null 2>&1 && files+=( patches.lock.json )
   git checkout -- "${files[@]}"
-  if ! $COMPOSER_CMD install --no-interaction > "$UPDATE_STATE_DIR/rollback.log" 2>&1; then
+  # The failed attempt may have installed a Composer plugin (e.g. symfony/runtime with a new
+  # core minor) that the restored composer.json does not allow. Composer loads installed
+  # plugins before it does anything else, so the install would stop on it before it could
+  # remove it. Mark those plugins "false" (not run, no error) for this install only;
+  # allow-plugins is not part of composer.lock's content-hash, so composer.json is simply
+  # restored again afterwards.
+  blocked="$( installed_plugins_not_allowed )"
+  for plugin in $blocked; do
+    $COMPOSER_CMD config --no-plugins "allow-plugins.${plugin}" false >/dev/null 2>&1
+  done
+  $COMPOSER_CMD install --no-interaction > "$UPDATE_STATE_DIR/rollback.log" 2>&1 || install_rc=$?
+  [ -n "$blocked" ] && git checkout -- composer.json
+  if [ "$install_rc" -ne 0 ]; then
     cat "$UPDATE_STATE_DIR/rollback.log" >&2
     echo "WARNING: composer install failed while rolling back $1." >&2
     printf '%s\n' "Rolling back $1 left vendor/ out of step with composer.lock (composer install failed); later updates in this run may be affected. See the job log${CIRCLE_BUILD_URL:+: $CIRCLE_BUILD_URL}." \
@@ -734,6 +763,157 @@ raise_constraint_to_major() {           # $1 label, $2 major
   raise_constraint "$1" "^${2}.0"
 }
 
+##
+# Ticketing.
+#
+# The ticket is opened as soon as the run knows which packages it is going to update, before
+# composer touches anything, so a run that fails part-way still leaves a ticket behind for
+# someone to pick up. It is updated once more when the run ends: with the PR link when the
+# PR was created, or with a note saying why there is no PR and that the work has to be
+# finished by hand. An EXIT trap covers a run that dies somewhere unexpected.
+#
+# The provider script (create-<system>-ticket) prints "<ref><TAB><url><TAB><id>" when it
+# creates a ticket, and updates that ticket's description when called with TICKET_ID. An
+# older consumer override prints only "<ref><TAB><url>" or a bare URL: the ticket is still
+# opened and linked, it just cannot be updated afterwards.
+##
+TICKETING=""
+TICKET_SCRIPT=""
+TICKET_REF=""
+TICKET_URL=""
+TICKET_ID=""
+TICKET_PROJECTS=""
+TICKET_UPDATED=""
+
+# The packages the run failed on, from $UPDATE_STATE_DIR/failed, as the "- name: reason"
+# lines the ticket body takes, or "None.".
+failures_plain() {
+  local out="" name reason
+  if [ -s "$UPDATE_STATE_DIR/failed" ]; then
+    while IFS=$'\t' read -r name reason; do
+      [ -n "$name" ] && out+="- ${name}: ${reason}"$'\n'
+    done < "$UPDATE_STATE_DIR/failed"
+  fi
+  printf '%s' "${out:-None.}"
+}
+
+# The selected packages in the "core, webform, " form PROJECTS_UPDATED uses, for the ticket
+# that is opened before anything is updated.
+planned_projects() {
+  local pkg out=""
+  while IFS= read -r pkg; do
+    [ -z "$pkg" ] && continue
+    [ "$pkg" = "$CORE_TOKEN" ] && pkg="drupal/core"
+    out+="${pkg#drupal/}, "
+  done <<< "$PACKAGES"
+  printf '%s' "$out"
+}
+
+# Resolve the ticketing system and the provider script. The provider comes from
+# ticketing_system in the update-data blob, falling back to the TICKETING_SYSTEM env var
+# and then to productive. Resolved once: reading it twice with two separate defaults is how
+# the two halves drift apart.
+prepare_ticketing() {
+  local token_var token
+  TICKETING="$( resolve_ticketing_system )"
+  echo "Ticketing system: ${TICKETING}"
+  case "$TICKETING" in
+    none)
+      echo "Ticketing is disabled (ticketing_system=none)."
+      ;;
+    clickup|productive)
+      # A default nobody chose, with no token behind it, would otherwise skip ticketing
+      # in complete silence -- the provider scripts exit 0 by design so they can never
+      # fail the PR. Say so in the job log and in the PR.
+      if ticketing_system_was_defaulted; then
+        token_var="CU_TOKEN"
+        [ "$TICKETING" = "productive" ] && token_var="PRODUCTIVE_TOKEN"
+        eval "token=\${${token_var}:-}"
+        if [ -z "$token" ]; then
+          echo "WARNING: no ticketing system was specified and the default (${TICKETING}) has no ${token_var}; no ticket will be created." >&2
+          printf '%s\n' "No ticketing system was specified in update-data or TICKETING_SYSTEM, so the default (${TICKETING}) was used - but ${token_var} is not set, so no ticket was created. Set ticketing_system in the trigger POST, or add the token." \
+            >> "$UPDATE_STATE_DIR/notes"
+        fi
+      fi
+      TICKET_SCRIPT="$( pots_file "create-${TICKETING}-ticket" )"
+      if [ ! -x "$TICKET_SCRIPT" ]; then
+        echo "No ticket script found at ${TICKET_SCRIPT}; skipping ticketing."
+        TICKET_SCRIPT=""
+      fi
+      ;;
+    *)
+      echo "Unknown ticketing system '${TICKETING}' (expected clickup, productive or none); skipping ticketing."
+      ;;
+  esac
+}
+
+# Open the ticket for the packages about to be updated. Never fails the run: the provider
+# script always exits 0 and prints nothing when it could not create the ticket.
+open_ticket() {          # $1 projects, "core, webform, "
+  local out
+  [ -n "$TICKET_SCRIPT" ] || return 0
+  TICKET_PROJECTS="$1"
+  out="$( UPDATE_MODE="$UPDATE_MODE" PR_URL="" PR_NUMBER="" UPDATE_FAILURES="None." \
+    TICKET_ID="" TICKET_NOTE="" "$TICKET_SCRIPT" "$1" | tail -n 1 || true )"
+  if [[ "$out" == *$'\t'* ]]; then
+    TICKET_REF="${out%%$'\t'*}"
+    out="${out#*$'\t'}"
+    TICKET_URL="${out%%$'\t'*}"
+    [[ "$out" == *$'\t'* ]] && TICKET_ID="${out#*$'\t'}"
+  else
+    TICKET_URL="$out"
+  fi
+  if [ -n "$TICKET_URL" ]; then
+    echo "Ticket opened before applying the updates: ${TICKET_REF:-$TICKET_URL}"
+    [ -z "$TICKET_ID" ] && echo "WARNING: ${TICKET_SCRIPT} did not return a ticket id, so the ticket cannot be updated at the end of the run." >&2
+  fi
+  return 0
+}
+
+# Rewrite the ticket's description with the run's outcome. Uses PR_URL and PR_NUMBER when
+# set. Never fails the run.
+update_ticket() {        # $1 projects, $2 optional note (Markdown) on what needs attention
+  [ -n "$TICKET_SCRIPT" ] && [ -n "$TICKET_ID" ] || return 0
+  TICKET_UPDATED="yes"
+  UPDATE_MODE="$UPDATE_MODE" PR_URL="${PR_URL:-}" PR_NUMBER="${PR_NUMBER:-}" \
+    UPDATE_FAILURES="$( failures_plain )" TICKET_ID="$TICKET_ID" TICKET_NOTE="${2:-}" \
+    "$TICKET_SCRIPT" "$1" >/dev/null || true
+  return 0
+}
+
+# EXIT trap: a run that dies before it updated the ticket says so on the ticket, so the
+# ticket does not keep promising an update that is not coming.
+ticket_on_exit() {
+  local rc="$1"
+  [ "$rc" -ne 0 ] && [ -z "$TICKET_UPDATED" ] || return 0
+  update_ticket "$TICKET_PROJECTS" "The automated update run stopped with an error before it finished${CIRCLE_BUILD_URL:+ (job log: $CIRCLE_BUILD_URL)}, so no pull request was created. The updates need to be applied by hand." || true
+}
+
+# The ticket as a Markdown link for the PR body, or why there is none.
+ticket_link_markdown() {
+  local label
+  if [ -z "$TICKET_URL" ]; then
+    case "$TICKETING" in
+      clickup|productive)
+        # Configured but nothing came back: the provider script hit an error. Point at
+        # the job log, which has the reason, rather than leaving it to look intentional.
+        printf '%s' "_No ticket was created: the ${TICKETING} ticket could not be created. See the job log${CIRCLE_BUILD_URL:+ ($CIRCLE_BUILD_URL)} for the reason._" ;;
+      *)
+        printf '%s' "_No ticket was created for this update._" ;;
+    esac
+  elif [ -n "$TICKET_REF" ]; then
+    case "$TICKETING" in
+      clickup)    label="ClickUp ${TICKET_REF}" ;;
+      productive) label="Productive ${TICKET_REF}" ;;
+      *)          label="$TICKET_REF" ;;
+    esac
+    # Inside the link text, GitHub does not mistake "#123" for an issue in this repo.
+    printf '%s' "[${label}](${TICKET_URL})"
+  else
+    printf '%s' "$TICKET_URL"
+  fi
+}
+
  # Only do any work when the selector actually found something.
 if [ -n "$PACKAGES" ]; then
   # Fold every selected drupal/core* package into the single CORE_TOKEN entry, and put it
@@ -744,6 +924,12 @@ if [ -n "$PACKAGES" ]; then
     PACKAGES="$( printf '%s\n%s\n' "$CORE_TOKEN" "$PACKAGES" | sed '/^$/d' )"
   fi
   echo "Packages to update: $(echo "$PACKAGES" | tr '\n' ' ')"
+
+  # Open the ticket now, before anything is applied (see "Ticketing" above).
+  prepare_ticketing
+  open_ticket "$( planned_projects )"
+  trap 'ticket_on_exit $?' EXIT
+
   if [[ $(gh_branch_exist) == "false" ]]
   then
     echo "Creating Git branch for the sec update..."
@@ -1104,38 +1290,19 @@ if [ -n "$PACKAGES" ]; then
     while IFS=$'\t' read -r FNAME FREASON; do
       [ -n "$FNAME" ] && echo "  - ${FNAME}: ${FREASON}" >&2
     done < "$UPDATE_STATE_DIR/failed"
+    update_ticket "$TICKET_PROJECTS" "No pull request was created: none of the updates above could be applied automatically${CIRCLE_BUILD_URL:+ (job log: $CIRCLE_BUILD_URL)}. They need to be applied by hand."
     exit 1
   elif [ -z "$MESSAGE" ]
   then
     echo "Nothing to update."
+    update_ticket "$TICKET_PROJECTS" "The automated run made no changes for these packages, so no pull request was created${CIRCLE_BUILD_URL:+ (job log: $CIRCLE_BUILD_URL)}. Check whether they still need updating by hand."
   else
     echo "Pushing update changes to remote repo"
     echo "-------------------------------------------"
     git push --set-upstream origin $BRANCH_NAME
 
-    # The provider comes from ticketing_system in the update-data blob, falling back to
-    # the TICKETING_SYSTEM env var and then to productive. Resolved once: reading it twice
-    # with two separate defaults is how the two halves drift apart. Resolved before the PR
-    # body is built, so the warning below lands in the notes the body is made from.
-    TICKETING="$( resolve_ticketing_system )"
-    echo "Ticketing system: ${TICKETING}"
-    case "$TICKETING" in
-      clickup|productive)
-        # A default nobody chose, with no token behind it, would otherwise skip ticketing
-        # in complete silence -- the provider scripts exit 0 by design so they can never
-        # fail the PR. Say so in the job log and in the PR.
-        if ticketing_system_was_defaulted; then
-          TICKET_TOKEN_VAR="CU_TOKEN"
-          [ "$TICKETING" = "productive" ] && TICKET_TOKEN_VAR="PRODUCTIVE_TOKEN"
-          eval "TICKET_TOKEN=\${${TICKET_TOKEN_VAR}:-}"
-          if [ -z "$TICKET_TOKEN" ]; then
-            echo "WARNING: no ticketing system was specified and the default (${TICKETING}) has no ${TICKET_TOKEN_VAR}; no ticket will be created." >&2
-            printf '%s\n' "No ticketing system was specified in update-data or TICKETING_SYSTEM, so the default (${TICKETING}) was used - but ${TICKET_TOKEN_VAR} is not set, so no ticket was created. Set ticketing_system in the trigger POST, or add the token." \
-              >> "$UPDATE_STATE_DIR/notes"
-          fi
-        fi
-        ;;
-    esac
+    # TICKETING was resolved, and the ticket opened, before the updates ran (see
+    # "Ticketing" above).
 
     # Fold the database/configuration results, and any warnings the database phase
     # recorded, into one section of the PR body.
@@ -1180,11 +1347,10 @@ if [ -n "$PACKAGES" ]; then
       CONFIG_CHANGES="_No database updates or configuration changes came with these security updates._"
     fi
 
-    # The PR goes first, then the ticket, then the PR body is filled in. The ticket links
-    # the PR in its description, so the PR has to exist when the ticket is created; the
-    # PR body links the ticket, and that is filled in by the follow-up update the body
-    # needs anyway (the PR number only exists once the PR does). A PR that cannot be
-    # created ends the run before a ticket is opened for it.
+    # The ticket already exists (it was opened before the updates ran), so the PR links it
+    # from the start. Once the PR exists, the ticket is updated to link it back; when the
+    # PR cannot be created, the ticket is updated to say so instead. The PR body is
+    # patched once more afterwards for the PR number, which only exists once the PR does.
     echo "Creating the update Pull request."
     echo "-------------------------------------------"
     BODY=$(cat "$( pots_file "$PR_TEMPLATE" )")
@@ -1210,7 +1376,8 @@ if [ -n "$PACKAGES" ]; then
     # summary -- so it can contain double quotes and backslashes. Hand-building the JSON
     # with printf escaped newlines only, and a single quote in the model's output was
     # enough to make GitHub reject the whole request with HTTP 400. Let jq encode it.
-    BODY_JSON=${BODY//\[TICKET_URL\]/_The ticket is being created._}
+    TICKET_LINK="$( ticket_link_markdown )"
+    BODY_JSON=${BODY//\[TICKET_URL\]/"$TICKET_LINK"}
     PARAMETERS=$(jq -n \
       --arg title "$PR_TITLE" \
       --arg body  "$BODY_JSON" \
@@ -1237,9 +1404,10 @@ if [ -n "$PACKAGES" ]; then
       echo "Failed to create pull request: $PR_TITLE. HTTP status code: $http_status"
       # Without this the response body is captured and thrown away, leaving a bare status
       # code with no indication of what GitHub objected to.
-      echo "$response_body" | jq -r '[.message // empty] + [.errors[]?.message // empty] | .[]' 2>/dev/null \
-        || echo "$response_body"
+      PR_ERROR="$( echo "$response_body" | jq -r '[.message // empty] + [.errors[]?.message // empty] | join("; ")' 2>/dev/null || true )"
+      echo "${PR_ERROR:-$response_body}"
       echo "-------------------------------------------"
+      update_ticket "$PROJECTS_UPDATED" "The updates were applied and pushed to the branch \`${BRANCH_NAME}\`, but the pull request could not be created automatically (GitHub answered HTTP ${http_status}${PR_ERROR:+: $PR_ERROR})${CIRCLE_BUILD_URL:+ (job log: $CIRCLE_BUILD_URL)}. Open the pull request from that branch by hand."
       exit 1
     fi
     echo "Pull request: $PR_TITLE successfully created."
@@ -1247,64 +1415,16 @@ if [ -n "$PACKAGES" ]; then
     PR_NUMBER=$(echo "$response_body" | jq -r '.number // empty' 2>/dev/null || true)
     PR_URL=$(echo "$response_body" | jq -r '.html_url // empty' 2>/dev/null || true)
 
-    # Open the ticket, linking the PR. The provider script gates itself on its own
-    # configuration, prints "<reference><TAB><url>" (nothing when it is unconfigured or
-    # its API call fails) and always exits 0, so ticketing can never fail the run.
-    # TICKETING was resolved before the PR body was built.
-    TICKET_URL=""
-    TICKET_REF=""
-    case "$TICKETING" in
-      none)
-        echo "Ticketing is disabled (ticketing_system=none)."
-        ;;
-      clickup|productive)
-        TICKET_SCRIPT=$( pots_file "create-${TICKETING}-ticket" )
-        if [ -x "$TICKET_SCRIPT" ]; then
-          TICKET_OUT=$( UPDATE_MODE="$UPDATE_MODE" PR_URL="$PR_URL" PR_NUMBER="$PR_NUMBER" \
-            "$TICKET_SCRIPT" "$PROJECTS_UPDATED" | tail -n 1 || true)
-          # An older consumer override prints just the URL, with no reference before it.
-          if [[ "$TICKET_OUT" == *$'\t'* ]]; then
-            TICKET_REF="${TICKET_OUT%%$'\t'*}"
-            TICKET_URL="${TICKET_OUT#*$'\t'}"
-          else
-            TICKET_URL="$TICKET_OUT"
-          fi
-        else
-          echo "No ticket script found at ${TICKET_SCRIPT}; skipping ticketing."
-        fi
-        ;;
-      *)
-        echo "Unknown ticketing system '${TICKETING}' (expected clickup, productive or none); skipping ticketing."
-        ;;
-    esac
+    # Link the PR from the ticket opened before the updates ran, and bring its project and
+    # failure lists up to date with what the run actually did.
+    update_ticket "$PROJECTS_UPDATED"
 
-    if [ -z "$TICKET_URL" ]; then
-      case "$TICKETING" in
-        clickup|productive)
-          # Configured but nothing came back: the provider script hit an error. Point at
-          # the job log, which has the reason, rather than leaving it to look intentional.
-          TICKET_URL="_No ticket was created: the ${TICKETING} ticket could not be created. See the job log${CIRCLE_BUILD_URL:+ ($CIRCLE_BUILD_URL)} for the reason._"
-          ;;
-        *)
-          TICKET_URL="_No ticket was created for this update._"
-          ;;
-      esac
-    elif [ -n "$TICKET_REF" ]; then
-      case "$TICKETING" in
-        clickup)    TICKET_LABEL="ClickUp ${TICKET_REF}" ;;
-        productive) TICKET_LABEL="Productive ${TICKET_REF}" ;;
-        *)          TICKET_LABEL="$TICKET_REF" ;;
-      esac
-      # Inside the link text, GitHub does not mistake "#123" for an issue in this repo.
-      TICKET_URL="[${TICKET_LABEL}](${TICKET_URL})"
-    fi
-
-    # Fill in what only exists now: the ticket link and the PR number the environment
-    # links use. Without this the placeholders ship literally in the body. Non-fatal: the
+    # Fill in what only exists now: the PR number the environment links use, and the
+    # ticket link again (the body is rebuilt from the template). Without this the placeholders ship literally in the body. Non-fatal: the
     # PR itself is already created.
     if [ -n "$PR_NUMBER" ]; then
       # Quoted replacements, for the same patsub_replacement reason as above.
-      FINAL_BODY=${BODY//\[TICKET_URL\]/"$TICKET_URL"}
+      FINAL_BODY=${BODY//\[TICKET_URL\]/"$TICKET_LINK"}
       FINAL_BODY=${FINAL_BODY//\[PR_NUMBER\]/"$PR_NUMBER"}
       FINAL_BODY=${FINAL_BODY//\[PR-NUMBER\]/"$PR_NUMBER"}
       FINAL_BODY=${FINAL_BODY//\[PROJECT\]/"$SITE_NAME"}

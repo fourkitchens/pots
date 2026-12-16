@@ -83,7 +83,9 @@ ticket_template() {
 # UPDATE_FAILURES (env) holds one "- name: reason" line per package the run could not
 # update, or "None.". PR_URL and PR_NUMBER (env) are the
 # pull request run-update opened for these updates; when set, the body ends with a link
-# to it.
+# to it. TICKET_NOTE (env, Markdown) is an optional closing paragraph: run-update opens the
+# ticket before it applies anything, and uses this when it updates the ticket at the end
+# to say what went wrong (no pull request, updates to finish by hand).
 ticket_markdown() {
   local projects="$1" body projects_md failures_md="" failures line name reason
 
@@ -137,6 +139,10 @@ ticket_markdown() {
   if [ -n "${PR_URL:-}" ]; then
     body+=$'\n\n'"**Pull request ready for internal review**"
     body+=$'\n'"This ticket already has a pull request with these updates, and it is ready for internal review: [Pull request${PR_NUMBER:+ #$PR_NUMBER}](${PR_URL})"
+  fi
+  if [ -n "${TICKET_NOTE:-}" ]; then
+    body+=$'\n\n'"**Needs attention**"
+    body+=$'\n'"${TICKET_NOTE}"
   fi
   printf '%s\n' "$body"
 }

@@ -16,10 +16,15 @@
 #   PR_URL     (env) Optional. The pull request opened for these updates,
 #                    linked at the end of the ticket description. PR_NUMBER (env)
 #                    labels the link.
+#   TICKET_ID  (env) Optional. Update this existing task's description (re-rendered from
+#                    the same inputs, plus TICKET_NOTE) instead of creating a task.
+#                    run-update opens the ticket before it applies the updates and
+#                    updates it at the end of the run.
 #
 # Output:
-#   One line on stdout, "<reference><TAB><url>" -- the reference is the task's custom id,
-#   or "CU-<id>" -- or nothing when ticketing is unconfigured or the API call fails. All human-readable
+#   On create, one line on stdout, "<reference><TAB><url><TAB><id>" -- the reference is
+#   the task's custom id, or "CU-<id>"; the id is what TICKET_ID takes -- or nothing when
+#   ticketing is unconfigured or the API call fails. An update prints nothing. All human-readable
 #   logging goes to stderr so callers can capture the line with $( ... ). Always exits 0,
 #   so it can never abort the caller's PR.
 #
@@ -65,6 +70,22 @@ source "$TICKET_LIB"
 # ClickUp renders Markdown natively, so the body goes as-is.
 CU_BODY_MESSAGE=$( ticket_markdown "$PROJECTS_UPDATED" )
 CU_TICKET_TITLE="$( ticket_title )"
+
+# Update mode: rewrite the description of the task run-update opened earlier in the run.
+# Status, dates, assignee and custom fields were set at creation and are left alone.
+if [ -n "${TICKET_ID:-}" ]; then
+  UPDATE_HTTP=$(curl -s -o /dev/null -w "%{http_code}" --max-time 30 \
+    -X PUT "${CU_API}/task/${TICKET_ID}" \
+    -H "Authorization: ${CU_TOKEN}" \
+    -H "Content-Type: application/json" \
+    -d "$( jq -n --arg desc "$CU_BODY_MESSAGE" '{ description: $desc, markdown_content: $desc }' )") || UPDATE_HTTP="000"
+  if [ "$UPDATE_HTTP" = "200" ]; then
+    log "ClickUp task ${TICKET_ID} updated."
+  else
+    log "Warning: could not update ClickUp task ${TICKET_ID} (HTTP ${UPDATE_HTTP}); its description is out of date."
+  fi
+  exit 0
+fi
 
 # Open the task in a named status ("Ready for Dev" unless update-data says otherwise)
 # instead of the list's default, which is usually the backlog. ClickUp rejects the whole
@@ -176,8 +197,9 @@ fi
 if [ "$CU_HTTP" = "200" ] || [ "$CU_HTTP" = "201" ]; then
   TICKET_URL=$(jq -r '.url // empty' "$RESPONSE_FILE" 2>/dev/null || true)
   TICKET_REF=$(jq -r '.custom_id // (if .id then "CU-" + .id else empty end)' "$RESPONSE_FILE" 2>/dev/null || true)
+  TASK_ID=$(jq -r '.id // empty' "$RESPONSE_FILE" 2>/dev/null || true)
   log "ClickUp ticket ${TICKET_REF} created: ${TICKET_URL}"
-  printf '%s\t%s\n' "$TICKET_REF" "$TICKET_URL"   # the only stdout: the caller captures this
+  printf '%s\t%s\t%s\n' "$TICKET_REF" "$TICKET_URL" "$TASK_ID"   # the only stdout: the caller captures this
 else
   log "Warning: ClickUp task creation failed (HTTP ${CU_HTTP}); continuing without a ticket."
   log "$(cat "$RESPONSE_FILE" 2>/dev/null || true)"

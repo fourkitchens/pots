@@ -954,6 +954,27 @@ With the arrival of AutoSec to POTS, this set of SSH keys is no longer enough, b
 2. Add the private key to CircleCI: ` Project Settings -> SSH keys -> Additional SSH Keys `.
 3. Add the public key to GitHub: ` Project Settings -> Deploy Keys `.
 
+### When the ticket is created
+
+The ticket is opened **before** any update is applied, as soon as AutoSec knows which
+packages it is going to update, so a run that fails still leaves a ticket behind. It
+lists the packages selected for the update. At the end of the run AutoSec rewrites the
+ticket's description once more:
+
+| Outcome | What the ticket says |
+| --- | --- |
+| PR created | links the PR, ready for internal review, plus any package that could not be updated |
+| PR could not be created | the updates are on the pushed branch; open the PR from it by hand (with GitHub's error) |
+| None of the updates applied | the reasons per package; the updates need to be done by hand |
+| The run made no changes | no PR was created; check whether the packages still need updating |
+| The job stopped with an error | no PR was created; the updates need to be applied by hand (with the job link) |
+
+Only the description is rewritten; the status, assignee and custom fields set when the
+ticket was opened are left alone. A consumer override of `create-<system>-ticket` that
+prints only `<ref><TAB><url>` still gets its ticket opened and linked in the PR, but
+cannot be updated: print the task id as a third tab-separated field and accept
+`TICKET_ID` (update that ticket's description) to get the updates.
+
 ### Steps to set the ClickUp integration (optional)
 
 When configured, AutoSec creates a ClickUp task for each update PR and links it in the PR
