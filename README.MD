@@ -1437,6 +1437,37 @@ planned project. When a core advisory has no fix left in the installed major, th
 so in the PR and the ticket and leaves the site where it is, rather than taking the
 decision on its own.
 
+**Drupal core does move off an unsupported minor, in both modes.** Drupal security-supports
+only a few minors at a time; drupal.org lists them as `<supported_branches>` in
+`https://updates.drupal.org/release-history/drupal/current` (for example
+`10.6.,11.4.,11.5.,12.0.`). A site pinned to a minor that has dropped off that list, such as
+`~11.3.0` once 11.5 is out, gets no more releases. On the day of a core security release the
+grouped update then fails outright, because Composer refuses to install versions that have an
+advisory. So when the installed core minor is unsupported **and a core constraint in
+`composer.json` is what keeps it there** (a `~11.3.0` pin), the run raises every core
+constraint to the **oldest supported minor in the same major**: `~11.4.0` for a site on 11.3
+or 11.2. That is the smallest move that lands on a supported minor, and it keeps the site
+pinned to a minor as before. The PR marks it as a core minor upgrade to test. A constraint
+that already allows newer minors, such as `^11.0`, is never rewritten: the plain grouped
+update moves core as far as it allows. If core is still on an unsupported minor after that,
+the PR says so. In composer mode, core is selected for this even at `UPDATE_LEVEL=patch`.
+`UPDATE_EXCLUDE` matching `drupal/core` or `drupal/core-recommended` stops the move in both
+modes, even when another core package such as `drupal/core-dev` was selected. If the move
+fails (for example, a contrib module conflicts with the new minor), it is rolled back and the
+plain grouped update runs instead, so core still gets the releases left on its current
+minor. The failed move is reported in the PR and the ticket. If drupal.org cannot be reached,
+the PR says so and the run falls back to the plain grouped update. Set
+`UPDATE_MOVE_UNSUPPORTED_CORE_MINOR=NO` to switch this off.
+
+A new core release can bring in a new Composer plugin; Drupal 11.4, for example, adds
+`symfony/runtime`. A non-interactive Composer run stops on any plugin that
+`config.allow-plugins` in `composer.json` does not list. **For Drupal core updates only**,
+POTS allows such a plugin and retries, provided the `drupal/core` or
+`drupal/core-recommended` release being installed requires it directly. The `allow-plugins`
+change is committed with the core update, and the PR lists the plugin for review. A plugin
+brought in any other way, including by a contrib update, is never allowed automatically: the
+update is rolled back and the PR or job log names the plugin, so the project can decide.
+
 **Only packages `composer.json` declares get a constraint rewritten.** A package in
 `require-dev` is raised there, with `--dev`. A package that is only installed as a
 dependency of another one (a vulnerable `drupal/ctools` pulled in by a contrib module) is

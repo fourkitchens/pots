@@ -35,6 +35,10 @@
 #   UPDATE_DRUPAL_ORG_TIMEOUT
 #                     seconds to wait on the drupal.org release-history feed. Default 15.
 #                     A timeout means the package is treated as supported.
+#   UPDATE_MOVE_UNSUPPORTED_CORE_MINOR
+#                     YES (default) or NO. YES selects Drupal core when its installed minor
+#                     is no longer supported, so run-update moves it to the oldest supported
+#                     minor in the same major.
 #   UPDATE_EXCLUDE    space-separated globs of package names to hold back, e.g.
 #                     "drupal/core-* symfony/*"
 #   UPDATE_STATE_DIR  where to record the majors we deliberately skipped. Default: /tmp/pots-update
@@ -59,6 +63,18 @@ set -eo pipefail
 
 STATE_DIR="${UPDATE_STATE_DIR:-/tmp/pots-update}"
 mkdir -p "$STATE_DIR"
+# drupal-support-lib.sh caches drupal.org feeds here for the rest of the run.
+export UPDATE_STATE_DIR="$STATE_DIR"
+
+# drupal.org support helpers. Look for a project override first, then the vendored copy,
+# then next to this script, so a project that overrides this selector still finds it.
+for SUPPORT_LIB in ./.circleci/scripts/updates/drupal-support-lib.sh \
+                   ./vendor/fourkitchens/pots/scripts/updates/drupal-support-lib.sh \
+                   "$(dirname "$0")/drupal-support-lib.sh"; do
+  [ -f "$SUPPORT_LIB" ] && break
+done
+# shellcheck source=drupal-support-lib.sh
+source "$SUPPORT_LIB"
 
 log() { echo "[updates:select] $*" >&2; }
 
@@ -105,37 +121,7 @@ fi
 ##
 : > "$STATE_DIR/allow-major"
 
-drupal_branch_unsupported() {
-  # $1 = composer package name, $2 = installed version
-  local pkg="$1" version="$2" project feed supported branch
-  case "$pkg" in
-    drupal/*) project="${pkg#drupal/}" ;;
-    *) return 1 ;;
-  esac
-  feed="$(curl -sS --max-time "${UPDATE_DRUPAL_ORG_TIMEOUT:-15}" \
-    "https://updates.drupal.org/release-history/${project}/current" 2>/dev/null || true)"
-  [ -z "$feed" ] && return 1
-  # An explicitly unsupported or unpublished project counts on its own.
-  if printf '%s' "$feed" | grep -qE '<project_status>(unsupported|unpublished)</project_status>'; then
-    return 0
-  fi
-  supported="$(printf '%s' "$feed" \
-    | tr -d '\n' \
-    | sed -n 's|.*<supported_branches>\([^<]*\)</supported_branches>.*|\1|p')"
-  # No supported_branches element means the project does not declare them; do not guess.
-  [ -z "$supported" ] && return 1
-  # Drupal strips the "8.x-" prefix from semver-style contrib versions in composer.
-  version="${version#v}"
-  IFS=',' read -r -a BRANCHES <<< "$supported"
-  for branch in "${BRANCHES[@]}"; do
-    branch="${branch#8.x-}"
-    [ -z "$branch" ] && continue
-    case "$version" in
-      "$branch"*) return 1 ;;
-    esac
-  done
-  return 0
-}
+# drupal_branch_unsupported comes from drupal-support-lib.sh.
 
 if [ "${UPDATE_ALLOW_UNSUPPORTED_MAJORS:-YES}" != "NO" ] && [ -s "$STATE_DIR/blocked" ]; then
   ABANDONED="$(composer outdated --direct --major-only --format=json 2>/dev/null \
@@ -197,6 +183,42 @@ for PKG in $CANDIDATES; do
   fi
 done
 PACKAGES="$(printf '%s' "$PACKAGES" | sed '/^$/d')"
+
+##
+# Drupal core on an unsupported minor.
+#
+# A core minor that drupal.org no longer lists as supported (e.g. 11.3 once 11.5 is out)
+# gets no further releases, so it never shows up above as having an update. Select core
+# anyway: run-update sees the unsupported minor and raises the core group to the oldest
+# supported minor in the same major. Like the unsupported-branch rule for contrib, this
+# applies at UPDATE_LEVEL=patch too -- a dead minor gets no patches either. It honours
+# UPDATE_EXCLUDE and UPDATE_MOVE_UNSUPPORTED_CORE_MINOR=NO. run-update checks both again
+# before moving the minor, because core also reaches it when another core package (e.g.
+# drupal/core-dev) is selected above, and only moves it when composer.json pins the minor.
+##
+if [ "${UPDATE_MOVE_UNSUPPORTED_CORE_MINOR:-YES}" != "NO" ] \
+  && ! printf '%s\n' "$PACKAGES" | grep -qE '^drupal/core(-[a-z-]+)?$'; then
+  CORE_VERSION="$(jq -r '[ (.packages // [])[] | select(.name == "drupal/core") | .version ][0] // empty' composer.lock 2>/dev/null || true)"
+  if [ -n "$CORE_VERSION" ]; then
+    CORE_TARGET="$(core_minor_target "$CORE_VERSION" "$(drupal_supported_branches drupal)")"
+    if [ -n "$CORE_TARGET" ]; then
+      CORE_EXCLUDED="no"
+      for PATTERN in ${UPDATE_EXCLUDE:-}; do
+        # shellcheck disable=SC2053
+        if [[ "drupal/core" == $PATTERN ]] || [[ "drupal/core-recommended" == $PATTERN ]]; then
+          CORE_EXCLUDED="yes"
+          break
+        fi
+      done
+      if [ "$CORE_EXCLUDED" = "yes" ]; then
+        log "Drupal core $CORE_VERSION is on an unsupported minor, but core matches UPDATE_EXCLUDE; leaving it."
+      else
+        log "Drupal core $CORE_VERSION is on an unsupported minor; selecting it so run-update moves it to $CORE_TARGET."
+        PACKAGES="$(printf '%s\n%s\n' "$PACKAGES" "drupal/core" | sed '/^$/d')"
+      fi
+    fi
+  fi
+fi
 
 # A package on an unsupported branch usually has NO minor-level update left -- that is
 # what being unsupported means -- so it would never reach run-update through the list

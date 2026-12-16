@@ -17,7 +17,11 @@
 #
 # Drupal core is always updated as one group, `composer update "drupal/core-*"
 # --with-all-dependencies`, in both modes: its packages are released in lockstep and must
-# stay on the same version.
+# stay on the same version. When the installed core minor is no longer supported on
+# drupal.org (e.g. 11.3 once 11.5 is out) AND composer.json's core constraint is what keeps
+# it there ("~11.3.0"), the group's constraints are instead raised to the oldest supported
+# minor in the same major ("~11.4.0"). If that move fails, the plain grouped update runs
+# instead; see core_minor_move_target.
 #
 # The two modes differ only in which packages are selected, which is delegated to an
 # overridable select-packages-<mode> script. Everything after that - the Drupal
@@ -47,6 +51,9 @@ pots_file () {
 }
 
 source "$( pots_file 4k-openai-lib.sh )"
+# drupal.org support data: supported branches, and the core minor to move an unsupported
+# minor to.
+source "$( pots_file drupal-support-lib.sh )"
 
 # Everything that differs between the two modes lives here.
 case "$UPDATE_MODE" in
@@ -141,6 +148,128 @@ core_installed_versions() {
     || true
 }
 
+##
+# Unsupported core minor.
+#
+# Drupal security-supports only a few minors at a time (drupal.org lists them as
+# <supported_branches>). A site pinned to a minor that has dropped off that list -- e.g.
+# "~11.3.0" once 11.5 is out -- gets no further releases, so the grouped update has nothing
+# to move to. Worse, Composer refuses to install versions with a security advisory, so on
+# the day of a core security release the update fails outright.
+#
+# So when the installed minor is unsupported, the core group's constraints are raised to the
+# OLDEST supported minor in the same major ("~11.4.0"): the smallest move that lands on a
+# supported minor, keeping the site pinned to a minor as before. Core never crosses a major
+# here either; a major with no supported minor left is handled by the major rules below.
+#
+# The move happens only when composer.json's core constraint is what holds core on the dead
+# minor (see core_constraint_blocks_minor). A constraint that already allows newer minors
+# ("^11.0") is left alone: the plain grouped update moves core further than the move would,
+# and rewriting it would narrow it. A core package matching UPDATE_EXCLUDE is never moved.
+# A move that fails falls back to the plain grouped update.
+#
+# Prints "MAJOR.MINOR" to move to, or nothing. Set UPDATE_MOVE_UNSUPPORTED_CORE_MINOR=NO to
+# switch this off.
+##
+# The version of a package recorded in composer.lock, normalised; empty when not locked.
+locked_version() {
+  normalise_version "$( jq -r --arg p "$1" \
+    '[ ((.packages // []) + (.["packages-dev"] // []))[] | select(.name == $p) | .version ][0] // empty' \
+    composer.lock 2>/dev/null )"
+}
+
+# True when drupal/core or drupal/core-recommended matches a glob in UPDATE_EXCLUDE. The
+# selector checks this too, but only when it adds core itself; core also arrives here when
+# another core package (core-dev) was selected the normal way.
+core_excluded() {
+  local pattern
+  for pattern in ${UPDATE_EXCLUDE:-}; do
+    # shellcheck disable=SC2053
+    if [[ "drupal/core" == $pattern ]] || [[ "drupal/core-recommended" == $pattern ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# True when a core constraint in composer.json is what keeps core on its installed minor,
+# i.e. some declared drupal/core* constraint does not allow "<target>.0" ("~11.3.0" does not
+# allow 11.4.0; "^11.0" does). Each constraint is tested directly with composer/semver from
+# the site's vendor directory (drupal/core requires it, so it is always installed).
+#
+# `composer outdated`'s latest-status cannot answer this: it judges semver-safety against
+# the INSTALLED version, so it reports 11.3.23 -> 11.4.15 as "semver-safe-update" even when
+# "~11.3.0" blocks it, and "update-possible" never shows up for a "~" pin.
+#
+# When composer/semver cannot be loaded the answer is "blocking": moving the minor is what
+# fixes an unsupported core, and the worst case is narrowing a wide constraint to "~X.Y.0".
+core_constraint_blocks_minor() {        # $1 target MAJOR.MINOR
+  local target="$1" section name constraint answer
+  [ -f vendor/composer/semver/src/Semver.php ] || return 0
+  while IFS=$'\t' read -r section name; do
+    [ -z "$name" ] && continue
+    constraint="$( jq -r --arg s "$section" --arg n "$name" '.[$s][$n] // empty' composer.json 2>/dev/null )"
+    [ -z "$constraint" ] && continue
+    # shellcheck disable=SC2016
+    answer="$( php -r '
+      spl_autoload_register(function ($c) {
+        $p = "Composer\\Semver\\";
+        if (strncmp($c, $p, strlen($p)) === 0) {
+          $f = "vendor/composer/semver/src/" . str_replace("\\", "/", substr($c, strlen($p))) . ".php";
+          if (is_file($f)) { require $f; }
+        }
+      });
+      try { echo Composer\Semver\Semver::satisfies($argv[1], $argv[2]) ? "allows" : "blocks"; }
+      catch (\Throwable $e) { echo "unknown"; }' "${target}.0" "$constraint" 2>/dev/null )"
+    [ "$answer" = "allows" ] || return 0
+  done < <( core_constraint_entries )
+  return 1
+}
+
+core_minor_move_target() {
+  [ "${UPDATE_MOVE_UNSUPPORTED_CORE_MINOR:-YES}" = "NO" ] && return 0
+  local current branches target
+  current="$( locked_version drupal/core )"
+  is_release_version "$current" || return 0
+  branches="$( drupal_supported_branches drupal )"
+  if [ -z "$branches" ]; then
+    printf '%s\n' "Could not read Drupal core's supported branches from drupal.org, so this run did not check whether core ${current} is on a supported minor." \
+      >> "$UPDATE_STATE_DIR/notes"
+    return 0
+  fi
+  target="$( core_minor_target "$current" "$branches" )"
+  [ -n "$target" ] || return 0
+  # This runs inside $( ... ): anything for the log goes to stderr.
+  if core_excluded; then
+    echo "Drupal core ${current} is on an unsupported minor, but core matches UPDATE_EXCLUDE; not moving its minor." >&2
+    return 0
+  fi
+  if ! core_constraint_blocks_minor "$target"; then
+    echo "Drupal core ${current} is on an unsupported minor, but composer.json already allows newer minors; running the plain grouped update." >&2
+    return 0
+  fi
+  printf '%s\n' "$target"
+}
+
+# After a successful plain core update: when core is still on an unsupported minor although
+# no move was attempted (composer.json allows newer minors, but something in the dependency
+# graph holds core back, or composer could not say), say so in the PR. Uses the feed cached
+# earlier in the run.
+note_core_still_unsupported() {
+  [ "${UPDATE_MOVE_UNSUPPORTED_CORE_MINOR:-YES}" = "NO" ] && return 0
+  core_excluded && return 0
+  local current branches target why
+  current="$( locked_version drupal/core )"
+  is_release_version "$current" || return 0
+  branches="$( drupal_supported_branches drupal )"
+  [ -n "$branches" ] || return 0
+  target="$( core_minor_target "$current" "$branches" )"
+  [ -n "$target" ] || return 0
+  why="$( why_not_summary drupal/core "${target}.0" )"
+  printf '%s\n' "$( oneline "Drupal core is still on ${current}, a minor drupal.org no longer supports, and this run did not move it to ${target}: composer.json was not what held it back, so its core constraints were left as they are${why:+. Composer says: ${why}}. Resolve what holds core back and move it to a supported minor by hand." )" \
+    >> "$UPDATE_STATE_DIR/notes"
+}
+
 # Requirement: the core packages must all land on the same version. The grouped update
 # should guarantee it, but a stale constraint on one of them can still split the set, and
 # a half-upgraded core is the kind of thing that must not reach a reviewer unannounced.
@@ -157,13 +286,113 @@ check_core_versions_match() {
   fi
 }
 
+##
+# New Composer plugins brought in by a core update.
+#
+# A core release can add a dependency that is a Composer plugin -- Drupal 11.4 adds
+# symfony/runtime. A non-interactive run stops on any plugin config.allow-plugins does not
+# list. For the core group only, such a plugin is allowed and the update retried, but only
+# when the drupal/core or drupal/core-recommended release being installed requires it
+# directly: that is core's own dependency, not something a contrib module dragged in.
+# Contrib updates never allow a plugin; they keep reporting it.
+##
+
+# The plugin a failed composer run stopped on because allow-plugins does not list it.
+blocked_plugin_in_log() {
+  local joined
+  joined="$( sed "s/$( printf '\033' )\[[0-9;]*m//g" "$1" 2>/dev/null | tr '\r\n' '  ' | tr -s ' ' )"
+  if [[ "$joined" =~ ([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\ contains\ a\ Composer\ plugin\ which\ is\ blocked ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  fi
+}
+
+# The blocked plugin from a failed core-group run, when the core release that run was
+# moving to requires it directly; empty otherwise.
+core_plugin_to_allow() {
+  local log="$1" plugin target pkg
+  plugin="$( blocked_plugin_in_log "$log" )"
+  [ -n "$plugin" ] || return 0
+  # The version composer was moving core TO: "Upgrading drupal/core (11.3.23 => 11.4.15)",
+  # else "Locking drupal/core (11.4.15)". Never any other line -- composer-patches logs
+  # "Removing drupal/core (11.3.23)" first, which is the old version.
+  target="$( grep -oE '(Upgrading|Downgrading) drupal/core \([^)]* => v?[0-9][^ )]*\)' "$log" 2>/dev/null \
+    | head -n 1 | sed -E 's/.*=> v?([^ )]+)\)$/\1/' )"
+  if [ -z "$target" ]; then
+    target="$( grep -oE '(Locking|Installing) drupal/core \(v?[0-9][^ )]*\)' "$log" 2>/dev/null \
+      | head -n 1 | sed -E 's/.*\(v?([^ )]+)\)$/\1/' )"
+  fi
+  [ -n "$target" ] || return 0
+  for pkg in drupal/core drupal/core-recommended; do
+    if $COMPOSER_CMD show "$pkg" "$target" --all --format=json 2>/dev/null \
+      | jq -e --arg p "$plugin" '(.requires // {}) | has($p)' >/dev/null 2>&1; then
+      printf '%s' "$plugin"
+      return 0
+    fi
+  done
+}
+
+# One attempt at the current package's update. Sets UPDATE_RC and leaves composer's output
+# in $UPDATE_LOG. The core group on an unsupported minor has its constraints raised instead.
+run_package_update() {
+  UPDATE_RC=0
+  if [ -n "$CORE_MINOR_TARGET" ]; then
+    raise_constraint "$PROJECT_LABEL" "~${CORE_MINOR_TARGET}.0" || UPDATE_RC=$?
+    cp "$RAISE_LOG" "$UPDATE_LOG"
+  else
+    $COMPOSER_CMD update "${UPDATE_TARGETS[@]}" "$UPDATE_FLAG" > "$UPDATE_LOG" 2>&1 || UPDATE_RC=$?
+    cat "$UPDATE_LOG" >&2
+  fi
+}
+
+# One full attempt at the current package: run_package_update, and for the core group the
+# bounded retry that allows a Composer plugin the core release itself requires (see
+# core_plugin_to_allow). CORE_ALLOWED_PLUGINS starts empty on every attempt: a failed
+# attempt is rolled back, which takes its allow-plugins changes with it.
+attempt_package_update() {
+  local _attempt plugin
+  CORE_ALLOWED_PLUGINS=""
+  run_package_update
+  [ "$IS_CORE_GROUP" = "yes" ] || return 0
+  for _attempt in 1 2 3 4 5; do
+    [ "$UPDATE_RC" -ne 0 ] || break
+    plugin="$( core_plugin_to_allow "$UPDATE_LOG" )"
+    [ -n "$plugin" ] || break
+    case " $CORE_ALLOWED_PLUGINS " in *" $plugin "*) break ;; esac
+    echo "Drupal core requires the Composer plugin ${plugin}, which allow-plugins does not list; allowing it for this core update and retrying."
+    # UPDATE_RC is still non-zero here, so a failure to write composer.json leaves this
+    # attempt failed and the normal rollback path restores composer.json.
+    if ! $COMPOSER_CMD config --no-plugins "allow-plugins.${plugin}" true; then
+      echo "WARNING: could not add ${plugin} to config.allow-plugins; treating the core update as failed." >&2
+      break
+    fi
+    CORE_ALLOWED_PLUGINS="${CORE_ALLOWED_PLUGINS:+$CORE_ALLOWED_PLUGINS }${plugin}"
+    run_package_update
+  done
+}
+
+# True when the last attempt failed: composer exited non-zero, or a patch did not apply
+# (composer-patches 1.x only warns, so composer can exit 0). Sets PATCH_FAILURE.
+attempt_failed() {
+  PATCH_FAILURE="$( patch_failure_reason "$UPDATE_LOG" )"
+  [ "$UPDATE_RC" -ne 0 ] || [ -n "$PATCH_FAILURE" ]
+}
+
 # Boil a failed composer run down to one reportable line.
 #
 # Composer prints its dependency conflicts as an indented "Problem N" block, which is the
 # part a human needs; everything around it is noise. Fall back to the last few non-empty
 # lines when the output does not match that shape (a network error, a plugin blowing up).
 summarise_composer_failure() {
-  local log="$1" summary
+  local log="$1" summary plugin
+  # A new dependency that is a Composer plugin stops a non-interactive run unless
+  # config.allow-plugins lists it. Outside the core group (see core_plugin_to_allow) that is
+  # the project's decision, so it is reported, never allowed.
+  plugin="$( blocked_plugin_in_log "$log" )"
+  if [ -n "$plugin" ]; then
+    printf 'The update brings in %s, a Composer plugin that config.allow-plugins in composer.json does not list, so Composer stopped. Decide whether to trust it, add "%s": true (or false) to allow-plugins, and run the update again.' \
+      "$plugin" "$plugin"
+    return 0
+  fi
   summary="$( sed -n '/^[[:space:]]*Problem [0-9]/,/^[[:space:]]*$/p' "$log" 2>/dev/null \
     | sed 's/^[[:space:]]*//' | sed '/^$/d' | head -n 8 )"
   if [ -z "$summary" ]; then
@@ -433,7 +662,8 @@ core_constraint_entries() {
 }
 
 # Rewrite the constraint for a package -- or for the whole core group -- to a given
-# major. Leaves composer's output in $RAISE_LOG and returns composer's exit code.
+# constraint (e.g. "^11.0", or "~11.4.0" for a core minor move). Leaves composer's output
+# in $RAISE_LOG and returns composer's exit code.
 #
 # The core group is raised as one set, from what composer.json actually declares:
 # requiring "drupal/core" by name would add a root dependency the project never had
@@ -446,8 +676,8 @@ core_constraint_entries() {
 # not declared at all is only there as a dependency of something else: requiring it would
 # add a root dependency the project never had, and pin it there after the package that
 # pulled it in drops it. That is left alone, with the reason in RAISE_SKIP_REASON.
-raise_constraint_to_major() {           # $1 label, $2 major
-  local label="$1" major="$2" rc=0 section name
+raise_constraint() {                    # $1 label, $2 constraint
+  local label="$1" constraint="$2" rc=0 section name
   local prod=() dev=()
   RAISE_LOG="$UPDATE_STATE_DIR/raise-$( printf '%s' "$label" | tr '/*' '--' ).log"
   RAISE_SKIP_REASON=""
@@ -457,13 +687,13 @@ raise_constraint_to_major() {           # $1 label, $2 major
       [ -z "$name" ] && continue
       if [ "$section" = "require-dev" ]; then
         if [ -n "$( installed_version "$name" )" ]; then
-          dev+=( "${name}:^${major}.0" )
+          dev+=( "${name}:${constraint}" )
         else
-          printf '%s\n' "$name is in require-dev at an older constraint and is not installed in CI, so it was left alone; raise it to ^${major}.0 by hand." \
+          printf '%s\n' "$name is in require-dev at an older constraint and is not installed in CI, so it was left alone; raise it to ${constraint} by hand." \
             >> "$UPDATE_STATE_DIR/notes"
         fi
       else
-        prod+=( "${name}:^${major}.0" )
+        prod+=( "${name}:${constraint}" )
       fi
     done < <( core_constraint_entries )
   else
@@ -472,13 +702,13 @@ raise_constraint_to_major() {           # $1 label, $2 major
       elif (.["require-dev"] // {} | has($p)) then "require-dev"
       else empty end' composer.json 2>/dev/null )"
     case "$section" in
-      require)     prod=( "${label}:^${major}.0" ) ;;
-      require-dev) dev=( "${label}:^${major}.0" ) ;;
+      require)     prod=( "${label}:${constraint}" ) ;;
+      require-dev) dev=( "${label}:${constraint}" ) ;;
       *)
         local parents
         parents="$( oneline "$( $COMPOSER_CMD why "$label" --no-interaction 2>/dev/null \
           | awk '{ print $1 }' | sort -u | head -n 3 | tr '\n' ' ' )" )"
-        RAISE_SKIP_REASON="${label} is not required directly in composer.json; it is installed as a dependency of another package${parents:+ (${parents})}. Moving it to ^${major}.0 has to come from updating the package that requires it, so no constraint was added for it."
+        RAISE_SKIP_REASON="${label} is not required directly in composer.json; it is installed as a dependency of another package${parents:+ (${parents})}. Moving it to ${constraint} has to come from updating the package that requires it, so no constraint was added for it."
         printf '%s\n' "$RAISE_SKIP_REASON" >> "$RAISE_LOG"
         cat "$RAISE_LOG" >&2
         return 1
@@ -497,6 +727,11 @@ raise_constraint_to_major() {           # $1 label, $2 major
   fi
   cat "$RAISE_LOG" >&2
   return "$rc"
+}
+
+# Raise a package -- or the whole core group -- to a whole major, "^MAJOR.0".
+raise_constraint_to_major() {           # $1 label, $2 major
+  raise_constraint "$1" "^${2}.0"
 }
 
  # Only do any work when the selector actually found something.
@@ -574,18 +809,61 @@ if [ -n "$PACKAGES" ]; then
     # stays un-updated for months. Capture the reason for the PR body and the ticket.
     UPDATE_LOG="$UPDATE_STATE_DIR/update-$( printf '%s' "$PROJECT_LABEL" | tr '/*' '--' ).log"
     UPDATE_RC=0
-    $COMPOSER_CMD update "${UPDATE_TARGETS[@]}" "$UPDATE_FLAG" > "$UPDATE_LOG" 2>&1 || UPDATE_RC=$?
-    cat "$UPDATE_LOG" >&2
+    # Core on an unsupported minor, pinned there by its own constraint, is moved to the
+    # oldest supported minor by rewriting its constraints (see core_minor_move_target): a
+    # plain update could not leave the dead minor. If the move fails, it is rolled back and
+    # the plain grouped update runs instead, so core still gets whatever its current minor
+    # has to offer.
+    CORE_MINOR_TARGET=""
+    CORE_MINOR_NOTE=""
+    CORE_MOVE_TARGET=""
+    CORE_MOVE_FAILURE=""
+    CORE_PLUGIN_NOTE=""
+    CORE_ALLOWED_PLUGINS=""
+    if [ "$IS_CORE_GROUP" = "yes" ]; then
+      CORE_MINOR_FROM="$( locked_version drupal/core )"
+      CORE_MINOR_TARGET="$( core_minor_move_target )"
+      CORE_MOVE_TARGET="$CORE_MINOR_TARGET"
+    fi
+    if [ -n "$CORE_MINOR_TARGET" ]; then
+      echo "Drupal core ${CORE_MINOR_FROM} is on an unsupported minor; moving the core group to ~${CORE_MINOR_TARGET}.0, the oldest supported minor in its major."
+    fi
+    attempt_package_update
+    if [ -n "$CORE_MINOR_TARGET" ] && attempt_failed; then
+      CORE_MOVE_FAILURE="${PATCH_FAILURE:-$( summarise_composer_failure "$UPDATE_LOG" )}"
+      CORE_MOVE_FAILURE="${CORE_MOVE_FAILURE:-see the CI log}"
+      CORE_MOVE_FAILURE="${CORE_MOVE_FAILURE%.}"
+      rollback_package_update "$PROJECT_LABEL"
+      echo "Moving Drupal core to ~${CORE_MINOR_TARGET}.0 failed; rolled it back. Running the plain grouped update instead."
+      CORE_MINOR_TARGET=""
+      attempt_package_update
+    fi
+    if [ "$IS_CORE_GROUP" = "yes" ] && [ "$UPDATE_RC" -eq 0 ] && [ -n "$CORE_ALLOWED_PLUGINS" ]; then
+      CORE_PLUGIN_NOTE="  - :electric_plug: **Composer plugin allowed:** $( printf '`%s` ' $CORE_ALLOWED_PLUGINS | sed 's/ $//; s/` `/`, `/g' ). The new core release requires it and it is a Composer plugin, so it was added to \`config.allow-plugins\` in composer.json. Review that it should run on this project."
+    fi
+    if [ -n "$CORE_MINOR_TARGET" ] && [ "$UPDATE_RC" -eq 0 ]; then
+      CORE_MINOR_NOTE="  - :arrow_up: **Core minor upgrade applied** (${CORE_MINOR_FROM} -> $( locked_version drupal/core )). The ${CORE_MINOR_FROM%.*}.x branch is no longer supported on drupal.org, so the core constraints in composer.json were raised to \`~${CORE_MINOR_TARGET}.0\`, the oldest supported minor. A minor upgrade can bring deprecations and database updates - test it before merging."
+    fi
     # A patch that no longer applies fails the package even when composer exited 0
     # (composer-patches 1.x only warns). Nothing of a failed package may be committed, and
     # composer may already have rewritten composer.lock, so roll it back before moving on.
-    PATCH_FAILURE="$( patch_failure_reason "$UPDATE_LOG" )"
-    if [ "$UPDATE_RC" -ne 0 ] || [ -n "$PATCH_FAILURE" ]; then
+    if attempt_failed; then
       FAILURE_REASON="${PATCH_FAILURE:-$( summarise_composer_failure "$UPDATE_LOG" )}"
+      if [ -n "$CORE_MOVE_FAILURE" ]; then
+        FAILURE_REASON="$( oneline "Core ${CORE_MINOR_FROM} is on an unsupported minor, and moving the core group to ~${CORE_MOVE_TARGET}.0 failed: ${CORE_MOVE_FAILURE:0:250}. The plain grouped update failed too: ${FAILURE_REASON:-see the CI log.}" )"
+      elif [ -n "$CORE_MINOR_TARGET" ]; then
+        FAILURE_REASON="$( oneline "Core ${CORE_MINOR_FROM} is on an unsupported minor, and moving the core group to ~${CORE_MINOR_TARGET}.0 failed: ${FAILURE_REASON:-see the CI log.}" )"
+      fi
       record_failure "$PROJECT_LABEL" "${FAILURE_REASON:-composer update failed; see the CI log.}"
       rollback_package_update "$PROJECT_LABEL"
       echo "Could not update $PROJECT_LABEL; rolled it back, recorded it for the PR and skipping it."
       continue
+    fi
+    if [ -n "$CORE_MOVE_FAILURE" ]; then
+      # The plain update went through; the failed move still needs a person.
+      record_failure "$PROJECT_LABEL" "$( oneline "Core ${CORE_MINOR_FROM} is on an unsupported minor (${CORE_MINOR_FROM%.*}.x), and moving the core group to ~${CORE_MOVE_TARGET}.0 failed: ${CORE_MOVE_FAILURE}. The plain grouped update within ${CORE_MINOR_FROM%.*}.x ran instead. Move core to a supported minor by hand." )"
+    elif [ "$IS_CORE_GROUP" = "yes" ] && [ -z "$CORE_MOVE_TARGET" ]; then
+      note_core_still_unsupported
     fi
     [ "$IS_CORE_GROUP" = "yes" ] && check_core_versions_match
 
@@ -618,7 +896,17 @@ if [ -n "$PACKAGES" ]; then
     ALLOW_MAJOR="no"
     MAJOR_REASON=""
     RAISE_LOG=""
-    if [ "$UPDATE_MODE" = "security" ] && package_still_vulnerable "$PROJECT_LABEL"; then
+    if [ -n "$CORE_MINOR_NOTE" ]; then
+      # Core already moved to a supported minor; the major rules have nothing to add.
+      MAJOR_UPGRADE_NOTE="$CORE_MINOR_NOTE"
+      if package_still_vulnerable "$PROJECT_LABEL"; then
+        MAJOR_UPGRADE_NOTE+=$'\n'"  - :warning: drupal/core is **still flagged by \`composer audit\`** after the minor upgrade. It needs attention by hand."
+      fi
+    elif [ -n "$CORE_MOVE_FAILURE" ]; then
+      # The minor move already failed and is recorded. Widening the same core constraints
+      # here would run into the same conflict and report core a second time.
+      :
+    elif [ "$UPDATE_MODE" = "security" ] && package_still_vulnerable "$PROJECT_LABEL"; then
       ALLOW_MAJOR="yes"
       MAJOR_REASON="No security fix is available within the current major"
     elif [ "$UPDATE_MODE" = "composer" ] && major_allowed "$PROJECT_LABEL"; then
@@ -718,6 +1006,11 @@ if [ -n "$PACKAGES" ]; then
           record_failure "$PROJECT_LABEL" "$( oneline "${MAJOR_REASON}, and no newer release exists in any major. There is no automatic fix for it." )"
         fi
       fi
+    fi
+    # A plugin allowed for the core update is listed under it, whichever path ran.
+    if [ -n "$CORE_PLUGIN_NOTE" ]; then
+      [ -n "$MAJOR_UPGRADE_NOTE" ] && MAJOR_UPGRADE_NOTE+=$'\n'
+      MAJOR_UPGRADE_NOTE+="$CORE_PLUGIN_NOTE"
     fi
     # The constraint raise is a second composer run, and a patch can fail there too. Drop
     # the whole package, in-major update included: a patched package is committed with its
