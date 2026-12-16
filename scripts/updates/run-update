@@ -1394,7 +1394,10 @@ if [ -n "$PACKAGES" ]; then
         -H "X-GitHub-Api-Version: 2022-11-28" \
         https://api.github.com/repos/$CIRCLE_PROJECT_USERNAME/$CIRCLE_PROJECT_REPONAME/pulls \
         -d "$PARAMETERS" \
-    )
+    ) || true
+    # A curl that could not reach GitHub at all exits non-zero; under `set -e` that would
+    # end the run before the ticket is told the PR is missing. -w still prints "000" then.
+    [ "${#response}" -ge 3 ] || response="000"
 
     # Extracting the HTTP status code from the response
     http_status="${response: -3}"
@@ -1407,7 +1410,12 @@ if [ -n "$PACKAGES" ]; then
       PR_ERROR="$( echo "$response_body" | jq -r '[.message // empty] + [.errors[]?.message // empty] | join("; ")' 2>/dev/null || true )"
       echo "${PR_ERROR:-$response_body}"
       echo "-------------------------------------------"
-      update_ticket "$PROJECTS_UPDATED" "The updates were applied and pushed to the branch \`${BRANCH_NAME}\`, but the pull request could not be created automatically (GitHub answered HTTP ${http_status}${PR_ERROR:+: $PR_ERROR})${CIRCLE_BUILD_URL:+ (job log: $CIRCLE_BUILD_URL)}. Open the pull request from that branch by hand."
+      if [ "$http_status" = "000" ]; then
+        PR_FAIL_WHY="GitHub could not be reached"
+      else
+        PR_FAIL_WHY="GitHub answered HTTP ${http_status}${PR_ERROR:+: $PR_ERROR}"
+      fi
+      update_ticket "$PROJECTS_UPDATED" "The updates were applied and pushed to the branch \`${BRANCH_NAME}\`, but the pull request could not be created automatically (${PR_FAIL_WHY})${CIRCLE_BUILD_URL:+ (job log: $CIRCLE_BUILD_URL)}. Open the pull request from that branch by hand."
       exit 1
     fi
     echo "Pull request: $PR_TITLE successfully created."
