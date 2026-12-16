@@ -192,18 +192,36 @@ core_excluded() {
   return 1
 }
 
-# True when a core constraint in composer.json is what keeps core on its installed minor:
-# composer reports "update-possible" for it, i.e. a newer release in the same major exists
-# but the declared constraint does not allow it ("~11.3.0"). Only declared entries are asked:
-# for a package that is not a root requirement composer judges semver-safety against the
-# installed version, which says nothing about composer.json. An unknown answer counts as
-# "not blocking", which leaves core on the plain grouped update.
-core_constraint_blocks_minor() {
-  local _section name status
-  while IFS=$'\t' read -r _section name; do
+# True when a core constraint in composer.json is what keeps core on its installed minor,
+# i.e. some declared drupal/core* constraint does not allow "<target>.0" ("~11.3.0" does not
+# allow 11.4.0; "^11.0" does). Each constraint is tested directly with composer/semver from
+# the site's vendor directory (drupal/core requires it, so it is always installed).
+#
+# `composer outdated`'s latest-status cannot answer this: it judges semver-safety against
+# the INSTALLED version, so it reports 11.3.23 -> 11.4.15 as "semver-safe-update" even when
+# "~11.3.0" blocks it, and "update-possible" never shows up for a "~" pin.
+#
+# When composer/semver cannot be loaded the answer is "blocking": moving the minor is what
+# fixes an unsupported core, and the worst case is narrowing a wide constraint to "~X.Y.0".
+core_constraint_blocks_minor() {        # $1 target MAJOR.MINOR
+  local target="$1" section name constraint answer
+  [ -f vendor/composer/semver/src/Semver.php ] || return 0
+  while IFS=$'\t' read -r section name; do
     [ -z "$name" ] && continue
-    status="$( outdated_entry "$name" --minor-only --all | cut -f2 )"
-    [ "$status" = "update-possible" ] && return 0
+    constraint="$( jq -r --arg s "$section" --arg n "$name" '.[$s][$n] // empty' composer.json 2>/dev/null )"
+    [ -z "$constraint" ] && continue
+    # shellcheck disable=SC2016
+    answer="$( php -r '
+      spl_autoload_register(function ($c) {
+        $p = "Composer\\Semver\\";
+        if (strncmp($c, $p, strlen($p)) === 0) {
+          $f = "vendor/composer/semver/src/" . str_replace("\\", "/", substr($c, strlen($p))) . ".php";
+          if (is_file($f)) { require $f; }
+        }
+      });
+      try { echo Composer\Semver\Semver::satisfies($argv[1], $argv[2]) ? "allows" : "blocks"; }
+      catch (\Throwable $e) { echo "unknown"; }' "${target}.0" "$constraint" 2>/dev/null )"
+    [ "$answer" = "allows" ] || return 0
   done < <( core_constraint_entries )
   return 1
 }
@@ -226,7 +244,7 @@ core_minor_move_target() {
     echo "Drupal core ${current} is on an unsupported minor, but core matches UPDATE_EXCLUDE; not moving its minor." >&2
     return 0
   fi
-  if ! core_constraint_blocks_minor; then
+  if ! core_constraint_blocks_minor "$target"; then
     echo "Drupal core ${current} is on an unsupported minor, but composer.json already allows newer minors; running the plain grouped update." >&2
     return 0
   fi
