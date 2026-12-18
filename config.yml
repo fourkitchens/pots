@@ -433,8 +433,8 @@ jobs:
       TERM: dumb
       # BUILD_TOOLS_VERSION: ^2.0.0-alpha4
     steps:
-      - restore-project:
-          workspace_root: << pipeline.parameters.artifact_workspace >>
+      # No restore-project here: deploy-to-pantheon-env restores the project
+      # itself, and doing it twice repeats the checkout and workspace attach.
       - install-terminus
       # The Terminus Secrets plugin shells out to rsync to upload the secrets
       # file to the environment's files/ directory. cimg/php does not ship rsync
