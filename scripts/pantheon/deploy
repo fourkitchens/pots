@@ -33,6 +33,11 @@ echo "Deleting old Multidevs for Closed PRs. Sending to Background."
 echo "Preparing Artifact for Pantheon."
 terminus -n build:gitignore:cut
 
+# Whether this deploy copies the canonical environment's database onto the
+# target. post-drush-commands reads CONTENT_CLONED, for example to rebuild a
+# search index that now describes another environment's search server.
+CONTENT_CLONED=NO
+
 echo "Building from $CI_BRANCH."
 echo "The Main Branch is $MAIN_BRANCH."
 if [[ "$CI_BRANCH" == "$MAIN_BRANCH" ]]
@@ -41,6 +46,7 @@ then
   if [[ "$CANONICAL_ENV" != "dev" ]]
   then
     terminus -n env:clone-content "$TERMINUS_SITE.$CANONICAL_ENV" dev
+    CONTENT_CLONED=YES
     if [[ ! -z "$SANITIZE_SCRIPT" ]]
     then
       echo "Sanitizing Database."
@@ -57,6 +63,7 @@ else
   then
     echo "This project is set to clone content for multidevs every push."
     terminus -n build:env:create "$TERMINUS_SITE.$CANONICAL_ENV" "$TERMINUS_ENV" --clone-content $CREATE_OPTIONS
+    CONTENT_CLONED=YES
     if [[ ! -z "$SANITIZE_SCRIPT" ]]
     then
       echo "Sanitizing Database."
@@ -67,6 +74,7 @@ else
   then
     echo "This project is set to clone content for the github development multidev every push."
     terminus -n build:env:create "$TERMINUS_SITE.$CANONICAL_ENV" "$TERMINUS_ENV" --clone-content $CREATE_OPTIONS
+    CONTENT_CLONED=YES
     if [[ ! -z "$SANITIZE_SCRIPT" ]]
     then
       echo "Sanitizing Database."
@@ -74,6 +82,10 @@ else
       $( $SANITIZE_SCRIPT )
     fi
   else
+    # build:env:create only copies content when it creates the multidev.
+    if ! terminus -n env:info "$TERMINUS_SITE.$TERMINUS_ENV" > /dev/null 2>&1; then
+      CONTENT_CLONED=YES
+    fi
     terminus -n build:env:create "$TERMINUS_SITE.$CANONICAL_ENV" "$TERMINUS_ENV" $CREATE_OPTIONS
   fi
 fi
@@ -91,6 +103,8 @@ if [[ ! -z "$PANTHEON_YML_DIFF" || ! -z "$PANTHEON_UPSTREAM_YML_DIFF" ]]; then
   echo "# Workaround change to pantheon.yml to force environment update" >> pantheon.yml
   terminus -n build:env:push "$TERMINUS_SITE.$TERMINUS_ENV" --message="Workaround change to pantheon.yml to force environment update"
 fi
+
+export CONTENT_CLONED
 
 # We make the assummption that this script is being run from the project root.
 if [ -f "./.circleci/scripts/drush-commands" ]; then
