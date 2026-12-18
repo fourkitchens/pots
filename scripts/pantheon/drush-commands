@@ -18,27 +18,51 @@ if [[ -z "$P_SITE" ]] || [[ -z "$P_ENV" ]]; then
 fi
 
 echo "Starting environment deploy commands."
-# Update the Drupal database
-terminus -n drush "$P_SITE.$P_ENV" -- updatedb -y
 
-# Clear Drupal cache
-echo "Clearing Drupal cache."
-terminus -n drush "$P_SITE.$P_ENV" -- cr
+# The step-by-step deploy: one SSH connection per command, and the project's
+# own drush-config-import when it has one.
+run_drush_steps() {
+  # Update the Drupal database
+  terminus -n drush "$P_SITE.$P_ENV" -- updatedb -y
 
-# If exported configuration is available, then import it.
-if [[ "$SYNC_CONFIG" != "NO" ]]; then
-  if [ -f "./.circleci/scripts/drush-config-import" ]; then
-    ./.circleci/scripts/drush-config-import $P_SITE $P_ENV
+  # Clear Drupal cache
+  echo "Clearing Drupal cache."
+  terminus -n drush "$P_SITE.$P_ENV" -- cr
+
+  # If exported configuration is available, then import it.
+  if [[ "$SYNC_CONFIG" != "NO" ]]; then
+    if [ -f "./.circleci/scripts/drush-config-import" ]; then
+      ./.circleci/scripts/drush-config-import $P_SITE $P_ENV
+    else
+      "$( dirname $0 )/drush-config-import" $P_SITE $P_ENV
+    fi
   else
-    "$( dirname $0 )/drush-config-import" $P_SITE $P_ENV
+    echo "SYNC_CONFIG is set to 'NO'. Leaving configuration alone."
   fi
-else
-  echo "SYNC_CONFIG is set to 'NO'. Leaving configuration alone."
-fi
 
-# Run post-update / deploy hooks.
-echo "Running deploy hooks."
-terminus -n drush "$P_SITE.$P_ENV" -- deploy:hook -y
+  # Run post-update / deploy hooks.
+  echo "Running deploy hooks."
+  terminus -n drush "$P_SITE.$P_ENV" -- deploy:hook -y
+}
+
+# The output of the deploy commands, for post-drush-commands to inspect, for
+# example to see which configuration the deploy imported.
+DEPLOY_LOG="$(mktemp)"
+export DEPLOY_LOG
+
+# `drush deploy` runs updatedb, config:import, cache:rebuild and deploy:hook
+# (and cache:warm on Drupal 11.2+) in one SSH connection. It can only stand in
+# for the steps above when they'd do a plain config import: not when the
+# project overrides drush-config-import or has config splits to import first.
+if [[ "$SYNC_CONFIG" != "NO" ]] \
+  && [ ! -f "./.circleci/scripts/drush-config-import" ] \
+  && find ./config -name "system.site.yml" | grep "./config" -q \
+  && ! find ./config -d -name "_splits" | grep "_splits" -q
+then
+  terminus -n drush "$P_SITE.$P_ENV" -- deploy -y 2>&1 | tee "$DEPLOY_LOG"
+else
+  run_drush_steps 2>&1 | tee "$DEPLOY_LOG"
+fi
 
 echo "Clearing the Edge cache."
 # Clear the environment cache
