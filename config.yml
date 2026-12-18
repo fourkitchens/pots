@@ -1031,8 +1031,21 @@ commands:
           command: |
             if ! command -v rsync &> /dev/null
             then
-              sudo apt-get update -y
-              sudo apt-get -y install rsync
+              # rsync comes from Ubuntu's own archive, so skip the third-party
+              # lists in sources.list.d: an outage at one of them (the git-core
+              # PPA has returned 503s) fails the update. Retry for the 404s a
+              # mirror returns while it syncs.
+              for attempt in 1 2 3; do
+                if sudo apt-get update -y -o Dir::Etc::sourceparts=- \
+                  && sudo apt-get -y install --no-install-recommends rsync
+                then
+                  break
+                fi
+                if [ "$attempt" -eq 3 ]; then
+                  exit 1
+                fi
+                sleep 10
+              done
             fi
   setup-project:
     description: setup php and node and download all dependencies for the project.
