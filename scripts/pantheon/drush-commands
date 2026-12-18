@@ -61,7 +61,7 @@ then
   {
     # As in drush-config-import: import the split definitions on their own
     # first, so a split added in this deploy is active for the main import.
-    if find ./config -d -name "_splits" | grep "_splits" -q ; then
+    if find ./config -depth -name "_splits" | grep "_splits" -q ; then
       echo "Updating configuration splits"
       terminus -n drush "$P_SITE.$P_ENV" -- pm-enable config_split
       terminus -n drush "$P_SITE.$P_ENV" -- config-import --source="../config/_splits" --partial --yes
