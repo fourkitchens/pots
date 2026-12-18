@@ -51,15 +51,24 @@ DEPLOY_LOG="$(mktemp)"
 export DEPLOY_LOG
 
 # `drush deploy` runs updatedb, config:import, cache:rebuild and deploy:hook
-# (and cache:warm on Drupal 11.2+) in one SSH connection. It can only stand in
-# for the steps above when they'd do a plain config import: not when the
-# project overrides drush-config-import or has config splits to import first.
+# (and cache:warm on Drupal 11.2+) in one SSH connection. It stands in for the
+# steps above unless the project overrides drush-config-import, whose import
+# may be something other than a plain config:import.
 if [[ "$SYNC_CONFIG" != "NO" ]] \
   && [ ! -f "./.circleci/scripts/drush-config-import" ] \
-  && find ./config -name "system.site.yml" | grep "./config" -q \
-  && ! find ./config -d -name "_splits" | grep "_splits" -q
+  && find ./config -name "system.site.yml" | grep "./config" -q
 then
-  terminus -n drush "$P_SITE.$P_ENV" -- deploy -y 2>&1 | tee "$DEPLOY_LOG"
+  {
+    # As in drush-config-import: import the split definitions on their own
+    # first, so a split added in this deploy is active for the main import.
+    if find ./config -d -name "_splits" | grep "_splits" -q ; then
+      echo "Updating configuration splits"
+      terminus -n drush "$P_SITE.$P_ENV" -- pm-enable config_split
+      terminus -n drush "$P_SITE.$P_ENV" -- config-import --source="../config/_splits" --partial --yes
+      terminus -n drush "$P_SITE.$P_ENV" -- cr
+    fi
+    terminus -n drush "$P_SITE.$P_ENV" -- deploy -y
+  } 2>&1 | tee "$DEPLOY_LOG"
 else
   run_drush_steps 2>&1 | tee "$DEPLOY_LOG"
 fi

@@ -911,8 +911,8 @@ excluded from the standard E2E job.
 
 - `drush-commands`: Provides the basic deployment drush commands to run update
    hooks, clear the cache, and sync configuration. When the project has no
-   `drush-config-import` override and no `config/_splits`, it runs them all as
-   one `drush deploy`, which saves an SSH connection per command. It saves the
+   `drush-config-import` override, it runs them all as one `drush deploy`, which
+   saves an SSH connection per command, after importing any `config/_splits`. It saves the
    commands' output to the file named in `$DEPLOY_LOG` for `post-drush-commands`.
 - `drush-config-import`: Provides the commands for importing configuration. By
    default, this provides drupal 8+ ready commands like `drush cim`, but can be
