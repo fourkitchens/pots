@@ -910,7 +910,10 @@ excluded from the standard E2E job.
 ### Pantheon Specific Scripts
 
 - `drush-commands`: Provides the basic deployment drush commands to run update
-   hooks, clear the cache, and sync configuration.
+   hooks, clear the cache, and sync configuration. When the project has no
+   `drush-config-import` override, it runs them all as one `drush deploy`, which
+   saves an SSH connection per command, after importing any `config/_splits`. It saves the
+   commands' output to the file named in `$DEPLOY_LOG` for `post-drush-commands`.
 - `drush-config-import`: Provides the commands for importing configuration. By
    default, this provides drupal 8+ ready commands like `drush cim`, but can be
    swapped out for something like `drush fra` if on drupal 7 or have a features
@@ -919,6 +922,9 @@ excluded from the standard E2E job.
    as solr, third party cache, or want to run `drush deploy:hook` to allow drush
    to run `HOOK_deploy_NAME()` as some post deploy cleanup code. See
    [Drush docs](https://github.com/drush-ops/drush/blob/78aa3b9d6a77aa6feb73408ee772d76d88a59e89/drush.api.php).
+   `$DEPLOY_LOG` holds the output of the deploy commands that just ran, so this
+   script can act on what they did, for example reindex search only when the
+   deploy imported search configuration.
 - `deploy-to-test`: Provides the deployment logic to get changes to the
    staging environment. By default, this provides the "deploy" services, syncs
    live to test, and a standard deploy.
