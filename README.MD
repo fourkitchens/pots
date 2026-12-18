@@ -919,6 +919,12 @@ excluded from the standard E2E job.
    as solr, third party cache, or want to run `drush deploy:hook` to allow drush
    to run `HOOK_deploy_NAME()` as some post deploy cleanup code. See
    [Drush docs](https://github.com/drush-ops/drush/blob/78aa3b9d6a77aa6feb73408ee772d76d88a59e89/drush.api.php).
+   `$CONTENT_CLONED` is `YES` when the deploy just copied another environment's
+   database onto this one: a new multidev, test with
+   `SYNC_LIVE_TO_TEST_ON_DEPLOY`, dev when `CANONICAL_ENV` isn't dev, the
+   `REBUILD_*_EVERY_PUSH` settings, and `sync-from-live`. Use it for work a
+   copied database needs, such as rebuilding a search index that describes the
+   source environment's search server.
 - `deploy-to-test`: Provides the deployment logic to get changes to the
    staging environment. By default, this provides the "deploy" services, syncs
    live to test, and a standard deploy.

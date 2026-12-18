@@ -28,6 +28,7 @@ fi
 # into the multidev. Omitting --db-only/--files-only clones both.
 echo "Cloning database and files from $CANONICAL_ENV into $TERMINUS_ENV."
 terminus -n env:clone-content "$TERMINUS_SITE.$CANONICAL_ENV" "$TERMINUS_ENV" --yes
+export CONTENT_CLONED=YES
 
 # Run the standard post-deploy drush commands against the refreshed multidev.
 if [ -f "./.circleci/scripts/drush-commands" ]; then

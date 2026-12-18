@@ -12,8 +12,10 @@ fi
 
 if [[ "$SYNC_LIVE_TO_TEST_ON_DEPLOY" == "YES" ]]; then
   terminus env:deploy "$TERMINUS_SITE".test --sync-content
+  export CONTENT_CLONED=YES
 else
   terminus env:deploy "$TERMINUS_SITE".test
+  export CONTENT_CLONED=NO
 fi
 
 # We make the assummption that this script is being run from the project root.

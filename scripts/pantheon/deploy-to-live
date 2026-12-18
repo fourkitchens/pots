@@ -18,6 +18,7 @@ terminus backup:create "$TERMINUS_SITE".live --element=db --keep-for=180
 
 echo "Deploying to Production"
 terminus env:deploy "$TERMINUS_SITE".live
+export CONTENT_CLONED=NO
 
 # We make the assummption that this script is being run from the project root.
 if [ -f "./.circleci/scripts/drush-commands" ]; then
